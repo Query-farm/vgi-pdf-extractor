@@ -7,7 +7,7 @@ Extract tables and repeated records with SQL, then check the results against the
 ## Try two real reports
 
 1. Install [DuckDB CLI 2.0.1](https://duckdb.org/install/).
-2. [Download the flight cancellations demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.2.4/flight-cancellations.zip) and unzip it. Open a terminal in the folder containing both PDFs.
+2. [Download the flight cancellations demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.3.0/flight-cancellations.zip) and unzip it. Open a terminal in the folder containing both PDFs.
 3. Run `duckdb -bail :memory: < flights.sql` or start `duckdb` and paste the following statements.
 
 ```sql
@@ -31,9 +31,82 @@ LIMIT 3;
 
 PSA cancelled 9.00% of its flights, compared with Southwest’s 2.86%. Open page 27 to check the printed counts. Now try `SHOW TABLES FROM flight_report.extracted;` or [join December and January](examples/flights/flights.sql) to see whose rate rose most. The table moves between reports, so we select it by caption.
 
-VGI downloads and caches a self-contained worker for Apple Silicon Macs, Linux (x64 or ARM64) and Windows x64. The PDFs stay on your machine. To reproduce this release exactly, use `github-auto://Query-farm/vgi-pdf-extractor@v0.2.4` as the location. This example requires no account, OCR engine or AI model. Substitute a local filename for `january.pdf` to explore your own document. Start with `SELECT * FROM flight_report.tables;` to inspect its layout.
+VGI downloads and caches a self-contained worker for Apple Silicon Macs, Linux (x64 or ARM64) and Windows x64. The PDFs stay on your machine. To reproduce this release exactly, use `github-auto://Query-farm/vgi-pdf-extractor@v0.3.0` as the location. This example requires no account, OCR engine or AI model. Substitute a local filename for `january.pdf` to explore your own document. Start with `SELECT * FROM flight_report.tables;` to inspect its layout.
 
 The worker uses [pdfplumber](https://github.com/jsvine/pdfplumber) to extract text and ruled tables locally. OCR and local vision are optional. External vision requires explicit configuration. For unattended imports, start with the [production checklist](OPERATIONS.md) and [validated invoice](examples/validated-invoice.sql).
+
+## Compare monthly reports by caption
+
+The operating carrier table moves from page 29 in December 2024 to page 27 in January 2025. The printed caption stays the same. If an editor asks whether cancellations increased, you can attach the folder once and calculate the rate for each month without finding either page.
+
+Unzip the [flight cancellations demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.3.0/flight-cancellations.zip) into a folder called `reports`. Start DuckDB in its parent directory. Keep only the two DOT PDFs in that folder. The [complete example](examples/monthly.sql) also shows how to investigate a withheld table.
+
+```sql
+CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
+INSTALL AND LOAD vgi FROM query.farm;
+
+ATTACH 'reports' AS monthly (
+    TYPE vgi, LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0'
+);
+
+SELECT filename, page_count FROM monthly.documents ORDER BY filename;
+SHOW TABLES FROM monthly.tables;
+
+SELECT filename, _page, count(*) AS airlines,
+       sum(flight_operations_scheduled) AS scheduled,
+       sum(flight_operations_cancelled) AS cancelled,
+       round(100.0 * cancelled / scheduled, 2) AS cancellation_pct
+FROM monthly.tables.flight_cancellations_by_reporting_operating_carrier
+GROUP BY filename, _page
+ORDER BY filename;
+```
+
+| File | Page | Airlines | Scheduled | Cancelled | Cancellation rate |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| december.pdf | 29 | 15 | 590,581 | 4,151 | 0.70% |
+| january.pdf | 27 | 14 | 539,747 | 16,312 | 3.02% |
+
+The percentage more than quadrupled. The carrier list changed, so the aggregate alone cannot tell you how an individual airline performed. The query sums the underlying counts before calculating the rate. Averaging airline percentages would give a small carrier as much weight as a large one.
+
+### Check the evidence
+
+```sql
+SELECT filename, page, layout, confidence, detail_rows,
+       checked_columns, total_status, viewer_url
+FROM monthly.table_index
+WHERE table_name = 'flight_cancellations_by_reporting_operating_carrier'
+ORDER BY filename;
+```
+
+Both rows show `matched` for the scheduled and cancelled counts. The worker excludes the printed summary from the detail rows. It never sums the printed rate or the rank. Open `viewer_url` to inspect the source rectangle. Each detail row also carries `filename`, `_page`, `_table`, `_row` and `_table_url`. `filename` is the PDF basename, including the extension. If the report already has a column headed “Filename”, the named table exposes its printed values as `_printed_filename`.
+
+The same `tables` schema works on a single PDF. Names come from printed captions, tagged titles or nearby headings. The worker drops table numbers, normalizes punctuation and retains qualifiers such as operating carrier. Use double quotes around SQL keywords. A nearby heading or OCR gives medium confidence at best. Confidence describes the available evidence. It cannot establish that every table in a PDF was found.
+
+A named table requires a unique usable caption and a successful strict detail read. The worker checks recognized summaries for count-like numeric columns in grids and reports, and checks both margins in pivots with totals. `matched` applies only to `checked_columns`. An unchecked table has no arithmetic guarantee. Inspect `status = 'review'` for missing headings, duplicate names, conflicting totals or layouts that need manual selection. On an individual PDF, `main.tables` and `extracted` still expose the original grids.
+
+A folder publishes a name only when every file has one accepted match with consistent captions, detected scale and currency context, layout, column names and types. Check `documents` for missing files, duplicate digests and PDFs with no grids. Attach a single file separately to inspect raw cells or query repeated records. See [folder limits](OPERATIONS.md#local-folders).
+
+### Let the worker choose a layout
+
+For a single attached PDF, use `read_table('Table 6A', page := 27, layout := 'auto')` to select a grid, report, pivot or repeated sections. The worker infers the pivot heading depth and row dimensions. If it cannot establish the headings, the query raises an error with a suggestion. Existing calls still default to `grid`. Automatic layout selects a reader and preserves its normal treatment of totals. For example, plain grid reads retain summary rows. Use the named tables above for automatic validation, or specify `validation` and `sum_columns` for an explicit report read.
+
+### Query one page first
+
+If you already know the page, make this your first query after attaching the January report. PDF Extractor checks the page tree when you attach. It can then read just page 27 to answer the question.
+
+```sql
+SELECT count(*) AS airlines,
+       sum(flight_operations_scheduled) AS scheduled,
+       sum(flight_operations_cancelled) AS cancelled
+FROM flight_report.read_table('Table 6A', page := 27, layout := 'report',
+                              validation := 'strict');
+```
+
+Expect 14 airlines, 539,747 scheduled flights and 16,312 cancellations. The caption also guards against reading an unrelated table if the page moves. Omit the page to search every page for the caption. You can also query a physical grid directly with `FROM flight_report.extracted.page_027_table_01`.
+
+Run `SHOW TABLES FROM flight_report.extracted` when you want all 84 table names. The first inventory request scans the full document. Looking up records, stitching across pages, and generating verified source links can also require a full scan. DuckDB clients that browse every schema automatically can trigger this work as soon as you attach.
+
+PDF Extractor can [reuse encrypted full-document extraction results across sessions](OPERATIONS.md#optional-local-document-cache). Disk storage is off by default.
 
 ### When a heading spans several lines
 
@@ -72,7 +145,7 @@ To read your own PDF, replace the filename. Use absolute paths for the PDF and e
 
 ## Query repeated records
 
-Record extraction requires version 0.2.2 or later. The [records demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.2.4/records.zip) includes three fictional PDFs and a SQL walkthrough. Extract the folder and run `duckdb -bail :memory: < records.sql` there. The SQL below uses the [source build](#build-from-source).
+Record extraction requires version 0.2.2 or later. The [records demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.3.0/records.zip) includes three fictional PDFs and a SQL walkthrough. Extract the folder and run `duckdb -bail :memory: < records.sql` there. The SQL below uses the [source build](#build-from-source).
 
 A personnel directory can print one employee after another, each with four labeled lines. A page break can even split a person’s name from their salary. Open the [fictional directory](examples/directory.pdf) and find employee 00103. The name is on page one and the salary is on page two. To count employees by department we need one row per employee.
 
@@ -894,6 +967,8 @@ Use `SHOW TABLES FROM report.main;` to list the helpers and original grids. The 
 
 | Relation | Contents |
 | --- | --- |
+| `documents` | Source basenames, page counts and version digests for one file or a folder. |
+| `table_index` | Caption, layout, confidence, checks and review evidence for each detected grid. |
 | `document` | One row with title, author, SHA-256 digest, counts of pages, words, lines, links, grids, layouts and pages without text. |
 | `metadata` | Original document properties as key-value pairs. |
 | `pages` | Text, dimensions in points, rotation and `has_text` per page. |
@@ -930,8 +1005,8 @@ DETACH report;
 
 - The worker extracts embedded text and detects ruled grids. Decorative borders, merged cells, borderless tables and multi-column layouts can confuse it. Check the source before interpreting the values. A PDF can contain useful text even when `tables` is empty.
 - Image-only pages need OCR. A false `has_text` also occurs on blank pages. Use the optional local Tesseract setup described above for scans. Embeddings run only in the optional semantic search mode.
-- Use a readable local `.pdf` file. Supply a decrypted copy for password-protected documents. The worker parses the full PDF at attachment. It limits inputs to 32 MiB, 300 pages, 2,048 tables, 256 columns per grid, 16 million text and metadata characters and 500,000 combined words and cells. Per-page complexity checks also apply. These limits do not guarantee a fixed peak memory footprint.
-- Each attachment identifies a specific file version. The worker keeps up to three parsed documents in memory per process. Detach and reattach to see file edits. If the original version disappears after eviction, a query can fail instead of reading new values under old headings.
+- Use a readable local `.pdf` file. Supply a decrypted copy for password-protected documents. Attachment checks file size, PDF structure, page count, dimensions and metadata. Local files over two pages or 64 KiB defer page decoding unless OCR is enabled. Content errors and extraction limits can surface on the first query that touches those pages. It limits inputs to 32 MiB, 300 pages, 2,048 tables, 256 columns per grid, 16 million text and metadata characters and 500,000 combined words and cells. Per-page complexity checks also apply. These limits do not guarantee a fixed peak memory footprint.
+- Each attachment identifies a specific file version. Each worker caches up to three whole documents and three individual page extractions in memory. Detach and reattach to see file edits. If the original version disappears before a deferred read or after eviction, the worker rejects the read. On deferred attachments the financials schema can be empty.
 - Local filenames are accepted only by the no-argument stdio executable. HTTP, launch mode and flagged invocations serve the packaged demo under the name `pdf_extractor`. Keep local file access confined to trusted SQL sessions.
 
 ## Test against annotated government reports

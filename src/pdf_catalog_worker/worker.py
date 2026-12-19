@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -39,9 +40,10 @@ from vgi.table_function import (
 )
 from vgi_rpc import ArrowSerializableDataclass
 
+from .catalog_tables import DOCUMENTS, INDEX, documents, folder_snapshot, inventory, is_folder
 from .citations import VIEWER
 from .datasets import Layout, arrow_type
-from .document import SAMPLE, Options, document, extracted_name, snapshot
+from .document import MAX_GRIDS, SAMPLE, Options, deferred_pages, document, extracted_name, snapshot, table_document
 from .extraction import ExtractFields
 from .features import ELEMENT, EXAMPLES, FIELDS, FINANCE, FUNCTIONS, LOGICAL, PROFILES, SECTION
 from .layouts import HINTS
@@ -60,6 +62,8 @@ _PAGE = column("page", _INT, "One-based page number in the PDF.")
 _NUM = column("table_no", _INT, "One-based table number on this page.")
 _BOX = [column(name, _FLOAT, desc + " edge in points from the top left.") for name, desc in BOX_EDGES.items()]
 _FIELDS = {
+    "documents": DOCUMENTS,
+    "table_index": INDEX,
     "document": [
         column("title", _TEXT, "Embedded title, if present."),
         column("author", _TEXT, "Embedded author, if present."),
@@ -140,6 +144,14 @@ _FIELDS = {
     ],
 }
 _EXAMPLES = {
+    "documents": (
+        "List source filenames, version digests and physical page counts.",
+        "SELECT filename, page_count FROM pdf_extractor.main.documents ORDER BY filename",
+    ),
+    "table_index": (
+        "Review inferred layouts, verified measures and reasons a caption was withheld from the tables schema.",
+        "SELECT table_name, layout, status FROM pdf_extractor.main.table_index ORDER BY filename, page, table_no",
+    ),
     "document": (
         "Inspect the report title and counts before reading the data.",
         "SELECT title, page_count, table_count FROM pdf_extractor.main.document ORDER BY title",
@@ -222,6 +234,10 @@ class Scan(TableFunctionGenerator[ScanArgs, Cursor]):
     @classmethod
     def on_bind(cls, params: BindParams[ScanArgs]) -> BindResponse:
         """Derive the columns from the catalog-provided arguments."""
+        if params.args.relation.startswith("@") and params.attach_opaque_data:
+            return BindResponse(
+                output_schema=inventory(params.attach_opaque_data).tables[params.args.relation[1:]].schema
+            )
         return BindResponse(output_schema=pa.schema(fields(params.args.relation, json.loads(params.args.headings))))
 
     @classmethod
@@ -234,9 +250,17 @@ class Scan(TableFunctionGenerator[ScanArgs, Cursor]):
         """Emit one bounded batch, with no synthetic row for an empty table."""
         if not params.attach_opaque_data:
             raise ValueError("Missing PDF attachment")
-        doc = document(params.attach_opaque_data)
-        if params.args.relation in SUPPORT:
-            table = record_support(params.attach_opaque_data, params.args.relation)
+        key = params.attach_opaque_data
+        name = params.args.relation
+        if name.startswith("@") or name in ("table_index", "documents") or name in SUPPORT:
+            if name.startswith("@"):
+                table = inventory(key).tables[name[1:]]
+            elif name == "table_index":
+                table = inventory(key).index
+            elif name == "documents":
+                table = documents(key)
+            else:
+                table = record_support(key, name)
             part = table.slice(state.offset, 1024)
             if not len(part):
                 out.finish()
@@ -245,7 +269,9 @@ class Scan(TableFunctionGenerator[ScanArgs, Cursor]):
             out.emit(batch)
             state.offset += len(batch)
             return
-        rows = doc.rows[params.args.relation]
+        grid = _GRID_NAME.fullmatch(name)
+        doc = table_document(key, int(grid[1])) if grid else document(key)
+        rows = doc.rows[name]
         chunk = rows[state.offset : state.offset + 1024]
         if not chunk:
             out.finish()
@@ -338,7 +364,7 @@ _EXTRACTED = Schema(
 def extracted_table(key: bytes, page: int, num: int) -> TableInfo:
     """Use the same bound schema and scan as main.read_table(page, num)."""
     name = extracted_name(page, num)
-    grid = document(key).matrices[page, num]
+    grid = table_document(key, page).matrices[page, num]
     columns = grid_schema(
         grid,
         ReadArgs(
@@ -452,13 +478,80 @@ def record_tables(key: bytes) -> list[TableInfo]:
     return result
 
 
+_NAMED = Schema(
+    path=["tables"],
+    comment="Validated SQL tables named after unique PDF captions. Inspect main.table_index for evidence.",
+    tags={
+        **SCHEMA_TAGS,
+        "vgi.title": "Captioned tables",
+        "vgi.example_queries": json.dumps(
+            [{"description": "List validated captions", "sql": "SHOW TABLES FROM pdf_extractor.tables"}]
+        ),
+    },
+)
+_FOLDER_TABLES = {"table_index", "documents"}
+
+
+def named_table(name: str, data: pa.Table) -> TableInfo:
+    """Bind a validated Arrow result through the same private scanner as the physical relations."""
+    desc = f"Interpreted rows for {name}. Check main.table_index for evidence and totals."
+    table = Table(
+        name=name,
+        columns=data.schema,
+        comment=desc,
+        cardinality_estimate=len(data),
+        column_comments={f.name: (f.metadata or {})[b"comment"].decode() for f in data.schema},
+        tags=tags(
+            "PDF " + name,
+            desc,
+            f'SELECT filename, count(*) FROM pdf_extractor.tables."{name}" GROUP BY filename ORDER BY filename',
+        ),
+    )
+    positional, named = scan_arguments_from(Arguments(positional=(pa.scalar("@" + name), pa.scalar("[]"))))
+    scan = ScanFunctionResult(
+        function_name=Scan.Meta.name,
+        schema_path=["main"],
+        positional_arguments=positional,
+        named_arguments=named,
+        required_extensions=[],
+    )
+    return replace(table.to_table_info(["tables"]), scan_function=scan.serialize())
+
+
 _CATALOG = Catalog(
     name="pdf_extractor",
-    schemas=[_SCHEMA, _EXTRACTED, _FINANCIALS, _RECORDS],
+    schemas=[_SCHEMA, _EXTRACTED, _FINANCIALS, _RECORDS, _NAMED],
     comment=DESCRIPTION,
     tags=CATALOG_TAGS,
     source_url="https://query.farm/vgi/",
 )
+
+
+_GRID_NAME = re.compile(r"page_([0-9]{1,3})_table_([0-9]{1,4})")
+
+
+def _raw_table(page: int, num: int, names: list[str]) -> TableInfo:
+    name = f"page_{page}_table_{num}"
+    desc = f"Grid {num} on page {page}, using the first row as column names."
+    query = f"SELECT _row FROM pdf_extractor.main.{name} ORDER BY _row"
+    return relation(name, [(h, "VARCHAR") for h in names], desc, query).to_table_info(["main"])
+
+
+def _physical_table(key: bytes, name: str, typed: bool) -> TableInfo | None:
+    match = _GRID_NAME.fullmatch(name)
+    if not match:
+        return None
+    page, num = int(match[1]), int(match[2])
+    canonical = extracted_name(page, num) if typed else f"page_{page}_table_{num}"
+    if not page or not num or name != canonical:
+        return None
+    count = deferred_pages(key)
+    if count and page > count:
+        return None
+    names = table_document(key, page).grids.get((page, num))
+    if names is None:
+        return None
+    return extracted_table(key, page, num) if typed else _raw_table(page, num, names)
 
 
 def grid_tables(key: bytes) -> list[TableInfo]:
@@ -466,10 +559,7 @@ def grid_tables(key: bytes) -> list[TableInfo]:
     result = []
     doc = document(key)
     for (page, num), names in doc.grids.items():
-        name = f"page_{page}_table_{num}"
-        desc = f"Grid {num} on page {page}, using the first row as column names."
-        query = f"SELECT _row FROM pdf_extractor.main.{name} ORDER BY _row"
-        result.append(relation(name, [(h, "VARCHAR") for h in names], desc, query).to_table_info(["main"]))
+        result.append(_raw_table(page, num, names))
     for name, layout in doc.datasets.items():
         desc = f"Combined data for {name}, with inferred types and source page, table and row numbers."
         query = f"SELECT _page, count(*) AS rows FROM pdf_extractor.main.{name} GROUP BY _page ORDER BY _page"
@@ -507,18 +597,49 @@ class PdfCatalog(ReadOnlyCatalogInterface):
         if not self.local and options != Options():
             raise ValueError("Extraction and source URL options require the local stdio worker")
         path = SAMPLE if name == "pdf_extractor" and not filename else Path(filename or name)
-        key = snapshot(path, options)
-        document(key)
+        folder = self.local and path.is_dir()
+        key = folder_snapshot(path, options) if folder else snapshot(path, options)
+        lazy = folder or (self.local and deferred_pages(key) > 0)
+        if not lazy:
+            document(key)
         result = super().catalog_attach(name="pdf_extractor", **kwargs)
         version = self.catalog_version(attach_opaque_data=AttachOpaqueData(key))
         return replace(
-            result, attach_opaque_data=AttachOpaqueData(key), attach_opaque_data_required=True, catalog_version=version
+            result,
+            supports_catalog_contents=result.supports_catalog_contents and not lazy,
+            attach_opaque_data=AttachOpaqueData(key),
+            attach_opaque_data_required=True,
+            catalog_version=version,
         )
 
     def schemas(
         self, *, attach_opaque_data: AttachOpaqueData, transaction_opaque_data: TransactionOpaqueData | None
     ) -> list[SchemaInfo]:
         """Report the table count for this document in schema discovery."""
+        if is_folder(attach_opaque_data):
+            return [
+                replace(
+                    _SCHEMA.to_schema_info(attach_opaque_data),
+                    estimated_object_count={"table": len(_FOLDER_TABLES), "table_function": 1},
+                ),
+                replace(_NAMED.to_schema_info(attach_opaque_data), estimated_object_count={"table": MAX_GRIDS}),
+            ]
+        if self.local and deferred_pages(attach_opaque_data):
+            # Zero means guaranteed empty. Use capacity bounds until a SHOW TABLES
+            # request, so VGI can issue table_get for a single physical table.
+            result = []
+            for schema, bound in (
+                (_SCHEMA, len(_TABLES) + 2 * MAX_GRIDS),
+                (_EXTRACTED, MAX_GRIDS),
+                (_RECORDS, 1),
+                (_FINANCIALS, len(FINANCE)),
+                (_NAMED, MAX_GRIDS),
+            ):
+                base = schema.to_schema_info(attach_opaque_data)
+                result.append(
+                    replace(base, estimated_object_count={**(base.estimated_object_count or {}), "table": bound})
+                )
+            return result
         info = _SCHEMA.to_schema_info(attach_opaque_data)
         counts = dict(info.estimated_object_count or {})
         doc = document(attach_opaque_data)
@@ -532,6 +653,12 @@ class PdfCatalog(ReadOnlyCatalogInterface):
             replace(
                 _RECORDS.to_schema_info(attach_opaque_data),
                 estimated_object_count={"table": len(discovered(attach_opaque_data))},
+            )
+        )
+        result.append(
+            replace(
+                _NAMED.to_schema_info(attach_opaque_data),
+                estimated_object_count={"table": len(inventory(attach_opaque_data).tables)},
             )
         )
         if count := len(statements(attach_opaque_data)):
@@ -550,7 +677,17 @@ class PdfCatalog(ReadOnlyCatalogInterface):
     def schema_contents(self, *, attach_opaque_data: AttachOpaqueData, path: SchemaPath, **kwargs: Any) -> Any:
         """Add detected tables for both full snapshots and individual schema requests."""
         entries = super().schema_contents(attach_opaque_data=attach_opaque_data, path=path, **kwargs)
+        location = [s.lower() for s in path]
+        if is_folder(attach_opaque_data):
+            if SchemaObjectType(kwargs["type"]) == SchemaObjectType.TABLE_FUNCTION:
+                return [f for f in entries if location == ["main"] and f.name == Scan.Meta.name]
+            if SchemaObjectType(kwargs["type"]) != SchemaObjectType.TABLE:
+                return []
+            if location != ["tables"]:
+                return [t for t in entries if location == ["main"] and t.name in _FOLDER_TABLES]
         if SchemaObjectType(kwargs["type"]) == SchemaObjectType.TABLE:
+            if location == ["tables"]:
+                return [named_table(name, table) for name, table in inventory(attach_opaque_data).tables.items()]
             if [s.lower() for s in path] == ["records"]:
                 return record_tables(attach_opaque_data)
             if [s.lower() for s in path] == ["financials"]:
@@ -571,17 +708,21 @@ class PdfCatalog(ReadOnlyCatalogInterface):
         **kwargs: Any,
     ) -> TableInfo | None:
         """Resolve a grid on clients that look up tables individually."""
-        if [s.lower() for s in schema_path] == ["records"]:
-            return next((t for t in record_tables(attach_opaque_data) if t.name == name.lower()), None)
-        if [s.lower() for s in schema_path] == ["financials"]:
-            return next((t for t in statements(attach_opaque_data) if t.name == name.lower()), None)
-        if [s.lower() for s in schema_path] == ["extracted"]:
-            for pair in document(attach_opaque_data).grids:
-                if extracted_name(*pair) == name.lower():
-                    return extracted_table(attach_opaque_data, *pair)
+        path = [s.lower() for s in schema_path]
+        name = name.lower()
+        if path == ["tables"]:
+            table = inventory(attach_opaque_data).tables.get(name)
+            return named_table(name, table) if table is not None else None
+        if is_folder(attach_opaque_data) and (path != ["main"] or name not in _FOLDER_TABLES):
             return None
-        if [s.lower() for s in schema_path] == ["main"] and name.lower().startswith(("page_", "data")):
-            return next((t for t in grid_tables(attach_opaque_data) if t.name == name.lower()), None)
+        if path == ["records"]:
+            return next((t for t in record_tables(attach_opaque_data) if t.name == name), None)
+        if path == ["financials"]:
+            return next((t for t in statements(attach_opaque_data) if t.name == name), None)
+        if path == ["extracted"] or (path == ["main"] and name.startswith("page_")):
+            return _physical_table(attach_opaque_data, name, typed=path == ["extracted"])
+        if path == ["main"] and name.startswith("data"):
+            return next((t for t in grid_tables(attach_opaque_data) if t.name == name), None)
         return super().table_get(
             attach_opaque_data=attach_opaque_data,
             transaction_opaque_data=transaction_opaque_data,

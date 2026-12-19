@@ -2,6 +2,12 @@
 
 Use this release for local DuckDB sessions where the operator controls the SQL and files. The no-argument stdio worker opens filenames as the user who launches DuckDB. HTTP, launch mode and flagged invocations serve the packaged sales report only. Keep local filenames, credentials and customer documents out of public services.
 
+## Local folders
+
+Use a dedicated folder of comparable native PDFs. Attachment snapshots visible, directly contained files with a case-insensitive `.pdf` suffix. It ignores nested directories, hidden files and unrelated extensions. A PDF symlink, unreadable or invalid source, empty selection or nondefault extraction options cause an error. Each visible filename contributes separately, even if two digests match. Reattach after additions, edits or removals.
+
+Limits per folder are 48 files, 128 MiB of input, 3,000 pages and 2,048 grids. Named inventories have a 64 MiB result budget. Per-file limits still apply. Full discovery reads the PDFs sequentially. The worker keeps up to two named inventories in memory. File links and digests are sensitive. Audit `documents` against an independent manifest before importing, then inspect `table_index` for withheld tables or unchecked measures. A matching caption and type cannot guarantee that a publisher kept the same definitions.
+
 ## Qualify a document family
 
 1. Pick representative originals, including blank, revised, rotated and multipage examples. Record which tables, columns, row counts, dates and totals you expect. Include deliberately incorrect cases.
@@ -12,7 +18,7 @@ Use this release for local DuckDB sessions where the operator controls the SQL a
 
 For [repeated records](README.md#query-repeated-records), fix the boundary labels and column types for each document family. Check the number of records against an independent source and verify all child links. Inspect `record_issues` for automatic reads or rerun explicit reads with `output := 'issues'` in review mode. Require `reconcile := true` only when invoice totals equal the sum of unadjusted line amounts. Treat field evidence and viewer links as sensitive data.
 
-Strict mode checks consistency. Two readings can share a transcription error. An undetected grid, quoted field or unsupported layout needs review. The automatic catalog tables expose extraction candidates and have no implicit validation policy.
+Strict mode checks consistency. Two readings can share a transcription error. An undetected grid, quoted field or unsupported layout needs review. The physical grids and record tables expose extraction candidates. Captioned relations under `tables` apply additional checks documented in the [monthly example](README.md#compare-monthly-reports-by-caption).
 
 ### Investigate a rejected record
 
@@ -53,16 +59,16 @@ make -j1 test-wheel
 make -j1 release-local
 ```
 
-`make test-wheel` installs the wheel into an isolated environment and checks stock DuckDB, OCR, rollback and both provider protocols using local fixtures. `make release-local` stages the wheel, source distribution, runtime constraints, two runnable ZIP files and SHA-256 checksums under `dist/v0.2.4/`. It executes both extracted walkthroughs and does not publish. These checks require no model server or API credentials.
+`make test-wheel` installs the wheel into an isolated environment and checks stock DuckDB, OCR, rollback and both provider protocols using local fixtures. `make release-local` stages the wheel, source distribution, runtime constraints, two runnable ZIP files and SHA-256 checksums under `dist/v0.3.0/`. It executes both extracted walkthroughs and does not publish. These checks require no model server or API credentials.
 
 The release workflow also runs the public PDF corpus, ICDAR, layout tests, native record benchmarks and stress checks serially before packaging. Run these on a CI runner. The public suites require downloads, and the record benchmark needs Poppler's `pdfseparate`. The optional live vision benchmark is outside these checks. See [release checks](RELEASE-CHECKS.md) for scope and limitations.
 
 For deployment install the verified wheel with the constraints included alongside it. Keep the previous environment intact so jobs can switch back by changing the worker path.
 
 ```sh
-(cd dist/v0.2.4 && shasum -a 256 --check SHA256SUMS)
+(cd dist/v0.3.0 && shasum -a 256 --check SHA256SUMS)
 uv venv --python 3.14 .runtime
-uv pip install --python .runtime/bin/python -c dist/v0.2.4/runtime-constraints.txt dist/v0.2.4/vgi_pdf_extractor_worker-0.2.4-py3-none-any.whl
+uv pip install --python .runtime/bin/python -c dist/v0.3.0/runtime-constraints.txt dist/v0.3.0/vgi_pdf_extractor_worker-0.3.0-py3-none-any.whl
 uv pip check --python .runtime/bin/python
 PDF_TEST_WORKER="$PWD/.runtime/bin/vgi-pdf-extractor-worker" uv run --with duckdb==2.0.1 python scripts/check_invoice.py
 ```
@@ -71,10 +77,24 @@ Use the absolute `.runtime/bin/vgi-pdf-extractor-worker` path in `LOCATION`. Kee
 
 ## Execution boundaries
 
-- Attach parses the full document. The worker retains up to three parsed snapshots per process. Files over 32 MiB, 300 pages, 16 million text and metadata characters, 500,000 combined words and cells, 2,048 grids or 256 columns per grid fail validation. A page is limited to 250,000 characters, 250,000 drawing edges and two million candidate line pairs after filtering. Tesseract has a 45-second timeout per page.
+- For local native PDFs over two pages or 64 KiB, attachment validates the page tree and file identity. A page-specific read checks that page. Run `SELECT * FROM report.document` after attaching as `report` to validate the full input before downstream work. OCR remains eager. Files over 32 MiB, 300 pages, 16 million text and metadata characters, 500,000 combined words and cells, 2,048 grids or 256 columns per grid fail validation. A page is limited to 250,000 characters, 250,000 drawing edges and two million candidate line pairs after filtering. Tesseract has a 45-second timeout per page.
 - These checks apply during parsing. They cannot cap the memory needed to decode a compressed PDF stream. Run unfamiliar documents under a dedicated low-privilege account with read-only source access, process memory limits, a job deadline and restricted outbound connectivity. Keep the PDF parser and OCR engine patched.
 - Model calls require an explicit attachment option. Local Ollama uses loopback. The external adapters additionally require operator configuration and `method := 'vision'`. Each request sends the **entire selected page image**, including unrelated text on that page, the request, schema and model name. Check the provider's retention terms and the data owner's permissions before enabling it. Keep cloud credentials scoped to the job. Use separate cache directories for different accounts and trust boundaries.
 - `DESCRIBE`, plain `EXPLAIN` and `LIMIT 0` were checked with stock DuckDB. Executing a query can incur charges even if it ultimately fails validation. A successful transaction rollback cannot reverse a provider request.
+
+## Optional local document cache
+
+For repeated queries in separate DuckDB sessions, set this variable before launching DuckDB.
+
+```sh
+export PDF_EXTRACTOR_CACHE_DIR="$HOME/.cache/vgi-pdf-extractor"
+```
+
+The worker creates a private `native-v1` subdirectory for encrypted physical rows and a generated key. The rows can contain sensitive text, file paths, form values and coordinates. Use a private local disk and restrict backups. Anyone with the database and the key can recover those rows. This cache is separate from the vision cache and its budget.
+
+Each lookup checks the source file digest. The cache identity includes the resolved path, content digest, attachment options, parser version and row format. Page-only reads, OCR, model responses and the built-in sample bypass this store. The worker caches up to eight full extractions for 24 hours each. It skips results with 100,000 or more words and cells combined, or over 32 MiB of serialized rows. Expiry cleanup happens on access. An unavailable or unauthenticated cache falls back to parsing the source.
+
+Unset `PDF_EXTRACTOR_CACHE_DIR` and restart DuckDB to disable reuse. To purge the stored documents, stop the workers and remove only the dedicated `native-v1` subdirectory. The `vgi-pdf-cache` command manages vision replies separately.
 
 ## Vision settings
 

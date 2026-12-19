@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+Attach a folder of PDF reports as a DuckDB database. [Download the two DOT reports](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.3.0/flight-cancellations.zip) and [run the monthly comparison](https://github.com/Query-farm/vgi-pdf-extractor/blob/v0.3.0/examples/monthly.sql).
+
+- Discover validated tables by caption under `tables` and inspect evidence in `table_index`. Attach a local folder to query compatible tables across every report with the source basename in `filename` and the page in `_page`. Printed “Filename” columns remain available as `_printed_filename`.
+- Use `layout := 'auto'` to infer the layout of one native grid. Existing reads keep their default layout.
+- Reuse each page's structure tree and index character positions to reduce repeated work during table discovery.
+- Defer decoding larger local PDFs until a query needs their contents. Page-qualified native table reads can skip other pages. Content-dependent validation errors may now occur at query time.
+- Set `PDF_EXTRACTOR_CACHE_DIR` to opt into encrypted reuse across sessions. See the [cache and retention guide](https://github.com/Query-farm/vgi-pdf-extractor/blob/v0.3.0/OPERATIONS.md#optional-local-document-cache).
+
 ## 0.2.4
 
 - PDF Catalog is now **PDF Extractor**. Use `LOCATION 'github-auto://Query-farm/vgi-pdf-extractor'` to query local PDF tables, repeated records and document structure.

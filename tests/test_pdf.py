@@ -145,7 +145,8 @@ def test_schema_lookup_and_empty_inventory(tmp_path: Path) -> None:
         key = result.attach_opaque_data
         assert key is not None
         schemas = catalog.catalog_contents(attach_opaque_data=key).schemas
-        assert [s.schema.path for s in schemas] == [["main"], ["extracted"], ["records"]]
+        assert [s.schema.path for s in schemas] == [["main"], ["extracted"], ["records"], ["tables"]]
+        assert len(schemas[3].tables) == count
         assert not schemas[2].tables
         assert len(schemas[1].tables) == count
         info = catalog.schema_get(path=["EXTRACTED"], attach_opaque_data=key, transaction_opaque_data=None)

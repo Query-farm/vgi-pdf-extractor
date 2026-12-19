@@ -18,7 +18,7 @@ from vgi.table_function import BindParams, OutputCollector, ProcessParams, Table
 from .citations import LINK_ARG, data_schema, link_batch, link_schema
 from .document import document
 from .features import Offset
-from .locators import locate
+from .locators import locate, selector_document
 from .meta import BOX_EDGES, column, tags
 from .validation import check_rows, check_source, parse_object
 from .vision import vision_grid
@@ -151,7 +151,7 @@ def source_names(args: DataArgs, types: dict[str, pa.DataType]) -> list[str]:
 
 def typed_rows(key: bytes, args: DataArgs, *, offset: int = 0) -> list[dict[str, Any]]:
     """Validate the full projection on the first batch. Recast only the requested slice on continuation."""
-    doc = document(key)
+    doc = selector_document(key, args.request, args.page, stitch=False) if args.method == "native" else document(key)
     types = layout(args.columns)
     wanted = source_names(args, types)
     if args.method == "auto" and doc.vision in ("openai", "anthropic"):

@@ -89,14 +89,24 @@ def outlines(pdf: PDF) -> dict[int, Rows]:
     return result
 
 
-def heading_tags(sheet: Page) -> dict[int, int]:
+def page_tree(sheet: Page) -> PDFStructTree | None:
+    """Read the optional structure tree once for both heading and caption discovery."""
+    if "StructTreeRoot" not in sheet.pdf.doc.catalog or not any(c.get("mcid") is not None for c in sheet.chars):
+        return None
+    try:
+        return PDFStructTree(sheet.pdf, sheet)
+    except Exception:
+        return None
+
+
+def heading_tags(tree: PDFStructTree | None) -> dict[int, int]:
     """Map marked content to heading depth using the page's structure tree."""
-    if "StructTreeRoot" not in sheet.pdf.doc.catalog:
+    if tree is None:
         return {}
     try:
         return {
             mid: int(node.type[1:] or "1")
-            for node in PDFStructTree(sheet.pdf, sheet).find_all(re.compile("^H[1-6]?$"))
+            for node in tree.find_all(re.compile("^H[1-6]?$"))
             for _, mid in node.all_mcids()
         }
     except Exception:

@@ -51,8 +51,8 @@ def main() -> None:
         assert db.execute("""SELECT table_catalog, count(*) FROM information_schema.tables
                               WHERE table_catalog IN ('roster','sales') AND table_schema='main'
                               GROUP BY 1 ORDER BY 1""").fetchall() == [
-            ("roster", 20),
-            ("sales", 21),
+            ("roster", 22),
+            ("sales", 23),
         ]
         assert (
             db.execute("""SELECT a.product, b.units::INT-a.units::INT AS gain FROM sales.page_1_table_1 a

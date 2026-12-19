@@ -39,7 +39,7 @@ def main() -> None:
     files = [download(month) for month in SOURCES]
     sql = (DEMO / "flights.sql").read_text()
     path = Path(os.getenv("PDF_TEST_WORKER", ".venv/bin/vgi-pdf-extractor-worker")).resolve()
-    location = "github-auto://Query-farm/vgi-pdf-extractor@v0.2.4"
+    location = "github-auto://Query-farm/vgi-pdf-extractor@v0.3.0"
     assert sql.count(location) == 2
     local = sql.replace(location, str(path).replace("'", "''"))
     for pdf in files:
@@ -103,6 +103,19 @@ def main() -> None:
         cell = db.execute("""SELECT value, viewer_url FROM published.cells
             WHERE page=27 AND table_no=1 AND row_no=26 AND col_no=6""").fetchone()
         assert cell == ("1899", url + "#page=27&search=1899&phrase=true&viewrect=428,330,95,13:~:text=21094-,1899,-9.0")
+        assert db.execute("""SELECT sum(flight_operations_cancelled)
+            FROM published.read_table('Table 6A',page:=27,layout:='auto')""").fetchone() == (16312,)
+        db.execute(f"ATTACH '{ROOT}' AS monthly (TYPE vgi, LOCATION '{location}')")
+        assert db.execute("""SELECT filename, _page, count(*), sum(flight_operations_scheduled),
+                                     sum(flight_operations_cancelled), count(DISTINCT _table_url)
+                              FROM monthly.tables.flight_cancellations_by_reporting_operating_carrier
+                              GROUP BY ALL ORDER BY filename""").fetchall() == [
+            ("december.pdf", 29, 15, 590581, 4151, 1),
+            ("january.pdf", 27, 14, 539747, 16312, 1),
+        ]
+        assert db.execute("""SELECT page, total_status FROM monthly.table_index
+                          WHERE table_name='flight_cancellations_by_reporting_operating_carrier'
+                          ORDER BY page""").fetchall() == [(27, "matched"), (29, "matched")]
         (ROOT / "results.json").write_text(json.dumps(results, default=str, indent=2) + "\n")
     with zipfile.ZipFile(ROOT / "flight-cancellations.zip", "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for asset in [*files, DEMO / "README.md", DEMO / "flights.sql"]:

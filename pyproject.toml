@@ -1,6 +1,6 @@
 [project]
 name = "vgi-pdf-extractor-worker"
-version = "0.2.4"
+version = "0.3.0"
 description = "Extract tables, repeated records and document structure from local PDFs in DuckDB."
 readme = "README.md"
 license = "0BSD"

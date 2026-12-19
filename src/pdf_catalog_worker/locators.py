@@ -20,7 +20,7 @@ from vgi.table_function import (
 from vgi_rpc import ArrowSerializableDataclass
 
 from .datasets import GridKey, Rows
-from .document import Document, document
+from .document import Document, document, table_document
 from .labels import matching_labels
 from .layouts import HINTS
 from .meta import column, tags
@@ -78,6 +78,17 @@ def match_tables(doc: Document, selector: str, page: int = 0, *, prefer_exact: b
         else:
             raise ValueError(_INVALID)
     return grids
+
+
+def selector_document(key: bytes, selector: str, page: int, *, stitch: bool) -> Document:
+    """Keep page-qualified labels and physical paths local. Sections and stitching need context."""
+    query = selector.strip()
+    if not stitch and not SCOPE.match(query):
+        match = _ROOT.match(query)
+        physical = page or (int(match[1]) if match and match[1] else 0)
+        if physical:
+            return table_document(key, physical)
+    return document(key)
 
 
 def locate(doc: Document, selector: str, page: int = 0, *, stitch: bool = False) -> GridKey:

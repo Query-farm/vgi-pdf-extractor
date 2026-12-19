@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from functools import lru_cache
@@ -25,12 +25,12 @@ from vgi_rpc import ArrowSerializableDataclass
 from .analysis import number
 from .citations import LINK_ARG, data_schema, link_batch, link_schema
 from .datasets import Rows, arrow_type, infer
-from .document import MAX_ITEMS, Grid, document, headers
+from .document import MAX_ITEMS, Grid, document, headers, table_document
 from .labels import lookup
 from .layouts import clean, markers, section_table
-from .locators import locate, match_tables
+from .locators import locate, match_tables, selector_document
 from .meta import column, tags
-from .pivot import pivot_table
+from .pivot import pivot_table, recommend
 from .report import report_rows, ungroup
 from .structured import PROVENANCE, _cast
 from .totals import reconcile
@@ -110,8 +110,8 @@ class ReadArgs:
         Arg(
             "layout",
             default="grid",
-            choices=["grid", "report", "pivot", "sections"],
-            doc="Report joins headings. Pivot returns cells. Sections stack captioned blocks.",
+            choices=["grid", "auto", "report", "pivot", "sections"],
+            doc="Auto detects a native layout. Grid uses the first row. Report joins headings. Pivot returns cells.",
         ),
     ] = "grid"
     row_headers: Annotated[
@@ -198,7 +198,7 @@ def page_text_grid(key: bytes, page: int, x0: float, top: float, x1: float, bott
         raise ValueError("Text region edges must be finite nonnegative coordinates")
     if (x1 and x1 <= x0) or (bottom and bottom <= top):
         raise ValueError("Text region must have positive width and height")
-    words = [word for word in document(key).rows["words"] if word["page"] == page]
+    words = [word for word in table_document(key, page).rows["words"] if word["page"] == page]
     if any((x0, top, x1, bottom)):
         words = [
             word
@@ -217,7 +217,7 @@ def table_number(key: bytes | None, args: ReadArgs) -> int:
             raise ValueError("Label selection requires a detected grid. Use table number 1 for text mode.")
         if not key:
             raise ValueError("Missing PDF attachment")
-        return lookup(document(key).rows["tables"], args.page, selector)
+        return lookup(table_document(key, args.page).rows["tables"], args.page, selector)
     if isinstance(selector, bool) or not isinstance(selector, int) or selector < 1:
         raise ValueError("Use a positive table number or a label from tables")
     return selector
@@ -228,12 +228,12 @@ def selected(key: bytes | None, args: ReadArgs) -> Grid:
     """Validate coordinates against this attachment, including header-only tables."""
     if not key:
         raise ValueError("Missing PDF attachment")
-    doc = document(key)
+    doc = table_document(key, args.page)
     num = table_number(key, args)
     if args.strategy == "text":
         if num != 1:
             raise ValueError("The text strategy estimates one grid per page. Use table number 1.")
-        if not 1 <= args.page <= len(doc.rows["pages"]):
+        if not any(p["page"] == args.page for p in doc.rows["pages"]):
             raise ValueError("Page outside the attached document")
         grid = page_text_grid(key, args.page, args.x0, args.top, args.x1, args.bottom)
         if not grid:
@@ -346,8 +346,46 @@ def vision_result(key: bytes, args: ReadArgs, schema: pa.Schema) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=schema)
 
 
+def automatic(key: bytes | None, args: ReadArgs) -> ReadArgs:
+    """Resolve the same physical recommendation at bind and scan, including page-only reads."""
+    if args.layout != "auto":
+        return args
+    if not key:
+        raise ValueError("Missing PDF attachment")
+    if (
+        args.strategy != "lines"
+        or args.method != "native"
+        or args.header_row != 1
+        or args.last_row
+        or args.row_headers != 1
+        or args.stitch
+        or args.normalize_units
+    ):
+        raise ValueError("Auto layout needs one native ruled table with default row settings and no scaling.")
+    grid = selected(key, args)
+    num = table_number(key, args)
+    doc = table_document(key, args.page)
+    g = next(t for t in doc.rows["tables"] if (t["page"], t["table_no"]) == (args.page, num))
+    hint = (
+        g
+        if "suggested_layout" in g
+        else recommend(grid, g["_boxes"], [w for w in doc.rows["words"] if w["page"] == args.page])
+    )
+    if not hint["suggested_header_row"]:
+        raise ValueError(
+            "Cannot determine a reliable layout. Inspect cells or set layout explicitly. " + hint["layout_reason"]
+        )
+    return replace(
+        args,
+        layout=hint["suggested_layout"],
+        header_row=hint["suggested_header_row"],
+        row_headers=hint["suggested_row_headers"],
+    )
+
+
 def read_schema(key: bytes | None, args: ReadArgs) -> pa.Schema:
     """Bind opt-in transformations without consulting providers."""
+    args = automatic(key, args)
     return link_schema(_base_schema(key, args), args.include_links, pivot=args.layout == "pivot")
 
 
@@ -389,8 +427,8 @@ def _base_schema(key: bytes | None, args: ReadArgs) -> pa.Schema:
     if args.validation == "strict" or args.require_evidence:
         if args.strategy != "lines":
             raise ValueError("Text estimates cannot establish grid evidence.")
+        doc = document(key) if args.stitch else table_document(key, args.page)
         selected(key, args)
-        doc = document(key)
         num = table_number(key, args)
         anchor = next(g for g in doc.rows["tables"] if (g["page"], g["table_no"]) == (args.page, num))
         if args.validation == "strict":
@@ -439,7 +477,7 @@ def prepared(key: bytes | None, args: ReadArgs) -> pa.Table:
         return section_table(selected(key, args), args.page, num, args.all_varchar, missing, args.accounting)
     if args.layout == "pivot":
         grid = selected(key, args)
-        doc = document(key)
+        doc = table_document(key, args.page)
         boxes = next(g["_boxes"] for g in doc.rows["tables"] if (g["page"], g["table_no"]) == (args.page, num))
         words = [w for w in doc.rows["words"] if w["page"] == args.page]
         return pivot_table(
@@ -476,7 +514,7 @@ def report_table(
     key: bytes, page: int, num: int, totals: bool, raw: bool, missing: frozenset[str], accounting: bool
 ) -> pa.Table:
     """Preserve coordinates while inferring types across the reconstructed columns."""
-    grid = document(key).matrices.get((page, num))
+    grid = table_document(key, page).matrices.get((page, num))
     if not grid:
         raise ValueError("No matching grid. Check tables for available pages.")
     if accounting:
@@ -616,7 +654,7 @@ class ReadTable(TableFunctionGenerator[ReadArgs, ReadCursor]):
     @classmethod
     def initial_state(cls, params: ProcessParams[ReadArgs]) -> ReadCursor:
         """Skip through the selected header, retaining original row numbers."""
-        return ReadCursor(offset=params.args.header_row)
+        return ReadCursor(offset=automatic(params.attach_opaque_data, params.args).header_row)
 
     @classmethod
     def process(cls, params: ProcessParams[ReadArgs], state: ReadCursor, out: OutputCollector) -> None:
@@ -628,6 +666,7 @@ def emit_batch(key: bytes | None, args: ReadArgs, schema: pa.Schema, state: Read
     """Emit up to 1024 rows for either spelling of read_table."""
     if not key:
         raise ValueError("Missing PDF attachment")
+    args = automatic(key, args)
     schema = data_schema(schema, args.include_links, pivot=args.layout == "pivot")
 
     def emit(batch: pa.RecordBatch) -> None:
@@ -714,8 +753,8 @@ class SelectorArgs:
         Arg(
             "layout",
             default="grid",
-            choices=["grid", "report", "pivot", "sections"],
-            doc="Report joins headings. Pivot returns cells. Sections stack captioned blocks.",
+            choices=["grid", "auto", "report", "pivot", "sections"],
+            doc="Auto detects a native layout. Grid uses the first row. Report joins headings. Pivot returns cells.",
         ),
     ] = "grid"
     row_headers: Annotated[
@@ -765,7 +804,8 @@ class SelectorArgs:
                 page = 1 if len(doc.rows["pages"]) == 1 else locate(doc, self.selector)[0]
             num = self.selector
         else:
-            page, num = locate(document(key), self.selector, self.page, stitch=self.stitch)
+            doc = selector_document(key, self.selector, page, stitch=self.stitch)
+            page, num = locate(doc, self.selector, self.page, stitch=self.stitch)
         return ReadArgs(
             page=page,
             table_no=AnyArrowValue(num, 1, "table_no"),
@@ -837,6 +877,9 @@ class ReadByName(TableFunctionGenerator[SelectorArgs, ReadCursor]):
     @classmethod
     def initial_state(cls, params: ProcessParams[SelectorArgs]) -> ReadCursor:
         """Start after the configured heading row."""
+        if params.args.layout == "auto":
+            args = params.args.resolve(params.attach_opaque_data)
+            return ReadCursor(offset=automatic(params.attach_opaque_data, args).header_row)
         return ReadCursor(offset=params.args.header_row)
 
     @classmethod

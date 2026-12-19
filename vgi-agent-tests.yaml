@@ -1,4 +1,12 @@
 tasks:
+  - name: captioned_sales
+    reference_sql: >-
+      SELECT (SELECT sum(units) FROM pdf_extractor.tables.orchard_sales_q1),
+             (SELECT sum(units) FROM pdf_extractor.tables.orchard_sales_q2)
+  - name: table_evidence
+    reference_sql: >-
+      SELECT filename, page_count, table_name FROM pdf_extractor.main.documents
+      JOIN pdf_extractor.main.table_index USING (filename, _sha256) WHERE status='ready' ORDER BY page
   - name: report_pages
     reference_sql: SELECT count(*) FROM pdf_extractor.main.pages WHERE has_text
   - name: table_width

@@ -50,6 +50,7 @@ cells
 columns
 data
 document
+documents
 elements
 extraction_issues
 fields
@@ -65,8 +66,25 @@ record_issues
 record_types
 row_roles
 sections
+table_index
 tables
 words
+
+query TT
+SELECT table_name, status FROM report.table_index ORDER BY page;
+----
+orchard_sales_q1	ready
+orchard_sales_q2	ready
+
+query TI
+SELECT filename, sum(units) FROM report.tables.orchard_sales_q2 GROUP BY filename;
+----
+sales.pdf	32
+
+query I
+SELECT sum(units) FROM report.read_table('Q2', layout := 'auto');
+----
+32
 
 query ITT
 SELECT page, label, label_source FROM report.tables ORDER BY page;

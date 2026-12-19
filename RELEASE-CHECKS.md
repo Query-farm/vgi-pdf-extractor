@@ -1,4 +1,4 @@
-# PDF Extractor 0.2.4 release checks
+# PDF Extractor 0.3.0 release checks
 
 This release targets trusted local DuckDB sessions. Qualify each document layout before unattended import. The HTTP and launch transports serve the packaged demonstration. See the [operating guide](OPERATIONS.md) for deployment and rejected records.
 

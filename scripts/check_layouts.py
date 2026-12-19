@@ -57,6 +57,11 @@ def main() -> None:
             ("servers", 1, 1, "sections", 1, 1, 3),
             ("survey", 2, 1, "pivot", 2, 1, 0),
         ]:
+            selector = f"{catalog}.read_table({page},{table},layout:="
+            expected = db.execute(
+                f"FROM {selector}'{layout}',header_row:={depth},row_headers:={width}) ORDER BY ALL"
+            ).fetchall()
+            assert db.execute(f"FROM {selector}'auto') ORDER BY ALL").fetchall() == expected
             assert db.execute(f"""SELECT suggested_layout,suggested_header_row,suggested_row_headers,section_count
                               FROM {catalog}.tables WHERE page={page} AND table_no={table}""").fetchone() == (
                 layout,

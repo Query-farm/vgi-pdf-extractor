@@ -31,16 +31,20 @@ def limit(name: str, default: int, minimum: int, maximum: int) -> int:
 def folder_path() -> Path:
     """Keep results, counters, locks and the default key in an owner-only directory."""
     folder = Path(os.getenv("PDF_CATALOG_VISION_CACHE", str(Path.home() / ".cache" / "vgi-pdf-catalog" / "vision")))
+    return private_folder(folder)
+
+
+def private_folder(folder: Path) -> Path:
+    """Require owner-only cache storage on POSIX."""
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if folder.is_symlink() or (
         os.name == "posix" and (folder.stat().st_mode & 0o077 or folder.stat().st_uid != os.getuid())
     ):
-        raise ValueError("Vision cache directory must be private (mode 0700).")
+        raise ValueError("Cache directory must be private (mode 0700).")
     return folder
 
 
-def _cipher(folder: Path) -> AESGCM:
-    secret = os.getenv("PDF_CATALOG_VISION_CACHE_KEY")
+def _cipher(folder: Path, secret: str | None) -> AESGCM:
     if secret is not None:
         try:
             key = base64.b64decode(secret, validate=True)
@@ -53,7 +57,7 @@ def _cipher(folder: Path) -> AESGCM:
                 with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
                     f.write(AESGCM.generate_key(bit_length=256))
             if path.is_symlink() or (os.name == "posix" and path.stat().st_mode & 0o077):
-                raise ValueError("Vision cache key must be private (mode 0600).")
+                raise ValueError("Cache key must be private (mode 0600).")
             key = path.read_bytes()
     if len(key) != 32:
         raise ValueError("Invalid vision cache key. Provide 32 random bytes encoded as standard base64.")
@@ -78,12 +82,14 @@ def _database(folder: Path, ttl: int) -> Iterator[sqlite3.Connection]:
 class ResultCache:
     """Share results across workers without keeping a database lock during network calls."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, *, documents: bool = False) -> None:
         """Initialize policy and encryption before incurring provider charges."""
         self.folder = folder
-        self.ttl = limit("CACHE_TTL_SECONDS", 86400, 0, 2592000)
-        self.capacity = limit("CACHE_MAX_ENTRIES", 512, 1, 10000)
-        self.cipher = _cipher(folder) if self.ttl else None
+        self.ttl = 86400 if documents else limit("CACHE_TTL_SECONDS", 86400, 0, 2592000)
+        self.capacity = 8 if documents else limit("CACHE_MAX_ENTRIES", 512, 1, 10000)
+        self.max_bytes = 32 * 1024 * 1024 if documents else None
+        secret = None if documents else os.getenv("PDF_CATALOG_VISION_CACHE_KEY")
+        self.cipher = _cipher(folder, secret) if self.ttl else None
 
     def lock(self, digest: str) -> FileLock:
         """Coalesce same-request misses using a bounded pool of process locks."""
@@ -112,7 +118,10 @@ class ResultCache:
         if not self.cipher:
             return
         nonce = os.urandom(12)
-        data = nonce + self.cipher.encrypt(nonce, json.dumps(answer).encode(), digest.encode())
+        clear = json.dumps(answer, separators=(",", ":")).encode()
+        if self.max_bytes and len(clear) > self.max_bytes:
+            return
+        data = nonce + self.cipher.encrypt(nonce, clear, digest.encode())
         now = int(time.time())
         with _database(self.folder, self.ttl) as db:
             db.execute("INSERT OR REPLACE INTO encrypted VALUES (?,?,?,?)", (digest, now, now + self.ttl, data))

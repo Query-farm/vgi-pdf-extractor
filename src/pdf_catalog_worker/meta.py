@@ -10,19 +10,15 @@ DESCRIPTION = (
     "Extract tables and repeated records from local PDFs and trace results to the original pages, words and cells."
 )
 DOC = (
-    "Attach a local PDF by filename using the stdio worker, or attach pdf_extractor for the built-in sales report. "
-    "Each attachment has its own typed grids and document structure. Physical page and grid numbers start at one. "
-    "Look up a table by its visible label, or copy its physical locator when names repeat. "
-    "Matching unique headings produce a combined dataset. Use read_table for an individual grid, "
-    "or opt into stitching for detail rows from a continuous table. Verify inferred units and summary rows "
-    "against the original text before aggregating. "
-    "Use ranked search for BM25, or semantic mode after installing the local model. "
-    "Start with record_types. Each kind is a table under records. "
-    "Use read_records for custom boundaries or validation. Inspect record_issues for warnings. "
-    "Recognized financial statements appear under financials, with amounts in printed units. "
-    "Request include_links := true with read_table or extract_data for _row_url and _table_url. "
-    "Use viewer_url on cells, fields, search results and elements to check the source. "
-    "The parser looks for ruled grids. Image-only pages may need separate OCR."
+    "Attach a PDF or a local folder of related reports with the stdio worker. "
+    "The built-in sales example works on every transport. "
+    "Use SHOW TABLES FROM pdf_extractor.tables for validated captions. Check main.table_index for withheld "
+    "grids and printed totals. A folder combines only compatible results present in every file. "
+    "For an individual PDF, read_table with layout := 'auto' interprets a ruled grid. "
+    "Select by visible caption or a one-based physical page and grid number. "
+    "Repeated labeled blocks appear as typed relations under records. Check record_issues before aggregation. "
+    "Use source links to compare inferred headings, units and totals with the printed evidence. "
+    "Image-only pages may require OCR."
 )
 KEYWORDS = json.dumps(["PDF", "document", "text extraction", "layout", "tables", "records", "cells"])
 MARKDOWN = (
@@ -33,6 +29,8 @@ MARKDOWN = (
     "This worker uses [pdfplumber](https://github.com/jsvine/pdfplumber) for text positions and table detection."
 )
 TASKS = [
+    {"name": "captioned_sales", "prompt": "Return Q1 and Q2 unit totals side by side using the tables schema."},
+    {"name": "table_evidence", "prompt": "List source filename, page count and validated table names in page order."},
     {
         "name": "typed_grid",
         "prompt": "Use extract_data to list products and integer units on page two, ordered by product.",

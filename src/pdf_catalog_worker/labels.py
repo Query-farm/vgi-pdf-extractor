@@ -24,9 +24,9 @@ def _inside(char: dict[str, Any], grid: dict[str, Any]) -> bool:
     )
 
 
-def _tagged(sheet: Page, grids: Rows) -> dict[int, tuple[str, str]]:
+def _tagged(sheet: Page, grids: Rows, tree: PDFStructTree | None) -> dict[int, tuple[str, str]]:
     """Link a Table to one grid through the positions of its marked content, excluding the caption."""
-    if "StructTreeRoot" not in sheet.pdf.doc.catalog:
+    if tree is None:
         return {}
     chars: dict[int, Rows] = defaultdict(list)
     for char in sheet.chars:
@@ -35,7 +35,7 @@ def _tagged(sheet: Page, grids: Rows) -> dict[int, tuple[str, str]]:
     if not chars:
         return {}
     candidates: dict[int, list[tuple[str, str]]] = defaultdict(list)
-    for table in PDFStructTree(sheet.pdf, sheet).find_all("Table"):
+    for table in tree.find_all("Table"):
         captions = [child for child in table.children if child.type == "Caption"]
         ids = {i for caption in captions for _, i in caption.all_mcids()}
         title = " ".join((table.title or "").split())
@@ -104,12 +104,12 @@ def _nearby(grid: dict[str, Any], grids: Rows, lines: Rows) -> tuple[str | None,
     return label, source
 
 
-def label_grids(sheet: Page, grids: Rows, lines: Rows) -> None:
+def label_grids(sheet: Page, grids: Rows, lines: Rows, tree: PDFStructTree | None) -> None:
     """Retain physical identifiers even if the PDF has no usable structural information."""
     if not grids:
         return
     try:
-        tags = _tagged(sheet, grids)
+        tags = _tagged(sheet, grids, tree)
     except ValueError, TypeError, IndexError, KeyError, AttributeError, StopIteration, RecursionError, AssertionError:
         # Optional structure trees are sometimes incomplete even in readable documents.
         tags = {}

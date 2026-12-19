@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import math
+import os
 import re
+import sqlite3
+from bisect import bisect_left
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
@@ -14,18 +18,21 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
 from pdfplumber.page import Page
+from pdfplumber.pdf import PDF
 from pdfplumber.table import TableFinder
+from pdfplumber.utils.text import extract_text
 
 from .analysis import analyze
 from .citations import Box, Citations, region
-from .datasets import GridKey, Layout, combine
+from .datasets import GridKey, Layout, Rows, combine
 from .labels import label_grids
 from .ocr import scan
-from .structure import decorate, heading_tags, issue, organize, outlines, spaced_pair
+from .structure import decorate, heading_tags, issue, organize, outlines, page_tree, spaced_pair
 from .structure import resolve as _resolve
 
 SAMPLE = Path(__file__).with_name("sales.pdf")
@@ -169,6 +176,9 @@ class BoundedFinder(TableFinder):
 
 def ruled_grids(sheet: Page) -> Iterator[tuple[Box, Grid, list[list[Box | None]] | None]]:
     """Limit sparse grid dimensions before allocating the dense matrix."""
+    # Index character midpoints once per page. Restore the original order within
+    # each row so coincident characters retain pdfplumber's exact reading order.
+    index: list[tuple[float, int, float]] | None = None
     for table in BoundedFinder(sheet).tables:
         width = len({cell[0] for cell in table.cells})
         height = len({cell[1] for cell in table.cells})
@@ -176,11 +186,66 @@ def ruled_grids(sheet: Page) -> Iterator[tuple[Box, Grid, list[list[Box | None]]
             raise ValueError("Extracted table exceeds 256 columns")
         if width * height > MAX_ITEMS:
             raise ValueError("Too many extracted words and cells")
-        yield table.bbox, table.extract(), [row.cells for row in table.rows]
+        if index is None:
+            index = sorted(
+                ((c["top"] + c["bottom"]) / 2, i, (c["x0"] + c["x1"]) / 2) for i, c in enumerate(sheet.chars)
+            )
+        matrix: Grid = []
+        chars = sheet.chars
+        rows = table.rows
+        for row in rows:
+            left, top, right, bottom = row.bbox
+            start = bisect_left(index, (top, -1, 0.0))
+            end = bisect_left(index, (bottom, -1, 0.0))
+            local = sorted((i, x, y) for y, i, x in index[start:end] if left <= x < right)
+            cells: list[str | None] = []
+            for box in row.cells:
+                if box is None:
+                    cells.append(None)
+                    continue
+                x0, y0, x1, y1 = box
+                group = [chars[i] for i, x, y in local if x0 <= x < x1 and y0 <= y < y1]
+                cells.append(extract_text(group) if group else "")
+            matrix.append(cells)
+        yield table.bbox, matrix, [row.cells for row in rows]
 
 
-def parse(data: bytes, options: Options = DEFAULT_OPTIONS, *, file_url: str | None = None) -> Document:
-    """Extract text, word boxes and ruled tables in one pass, using one-based coordinates."""
+def _check_pages(pdf: PDF) -> None:
+    """Validate cheap document limits before decoding any page contents."""
+    count = len(pdf.pages)
+    if count > MAX_PAGES:
+        raise ValueError(f"Too many pages (limit {MAX_PAGES})")
+    if not count:
+        raise ValueError("PDF has no pages")
+    if sum(len(str(value)) for value in pdf.metadata.values()) > MAX_TEXT:
+        raise ValueError("PDF exceeds the text limit")
+    if not all(math.isfinite(v) and v > 0 for page in pdf.pages for v in (page.width, page.height)):
+        raise ValueError("Invalid PDF page dimensions")
+
+
+@contextlib.contextmanager
+def _open(data: bytes) -> Iterator[PDF]:
+    """Open a bounded PDF and normalize parser failures for both discovery and scans."""
+    if len(data) > MAX_BYTES:
+        raise ValueError("PDF exceeds the 32 MiB file limit")
+    if b"%PDF-" not in data[:1024]:
+        raise ValueError("Expected a PDF file")
+    try:
+        with pdfplumber.open(io.BytesIO(data)) as pdf:
+            _check_pages(pdf)
+            yield pdf
+    except ValueError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, PDFPasswordIncorrect) or isinstance(exc.__context__, PDFPasswordIncorrect):
+            raise ValueError("Password-protected PDF. Supply a decrypted copy.") from exc
+        raise ValueError("Could not parse PDF structure") from exc
+
+
+def _extract(
+    data: bytes, options: Options, source_url: str | None, only_page: int | None
+) -> tuple[dict[str, Rows], dict[GridKey, Grid]]:
+    """Decode physical rows before inferring cross-page relationships and typed values."""
     rows: dict[str, list[dict[str, Any]]] = {
         k: []
         for k in (
@@ -203,177 +268,212 @@ def parse(data: bytes, options: Options = DEFAULT_OPTIONS, *, file_url: str | No
             "row_roles",
         )
     }
-    source_url = options.source_url or file_url
-    grids: dict[GridKey, list[str]] = {}
     matrices: dict[GridKey, Grid] = {}
-    if len(data) > MAX_BYTES:
-        raise ValueError("PDF exceeds the 32 MiB file limit")
-    if b"%PDF-" not in data[:1024]:
-        raise ValueError("Expected a PDF file")
-    try:
-        with pdfplumber.open(io.BytesIO(data)) as pdf:
-            if len(pdf.pages) > MAX_PAGES:
-                raise ValueError(f"Too many pages (limit {MAX_PAGES})")
-            if not pdf.pages:
-                raise ValueError("PDF has no pages")
-            text_size = 0
-            for key, value in sorted(pdf.metadata.items()):
-                text_size += len(str(value))
-                if text_size > MAX_TEXT:
-                    raise ValueError("PDF metadata exceeds the text limit")
-                rows["metadata"].append({"property": key, "value": str(value)})
-            bookmarks = outlines(pdf)
-            for page, sheet in enumerate(pdf.pages, 1):
-                start_line = len(rows["lines"])
-                start_grid = len(rows["tables"])
-                if not all(math.isfinite(v) and v > 0 for v in (sheet.width, sheet.height)):
-                    raise ValueError("Invalid PDF page dimensions")
-                if len(sheet.chars) > MAX_PAGE_CHARS or len(sheet.edges) > MAX_PAGE_EDGES:
-                    raise ValueError("PDF page exceeds the character or line complexity limit")
-                text = sheet.extract_text()
-                embedded = bool(text.strip())
-                use_ocr = options.ocr == "force" or (options.ocr == "auto" and not embedded)
-                recognized = scan(sheet, options.ocr_language) if use_ocr else None
-                if recognized:
-                    rows["lines"].extend(recognized.lines)
-                    text = "\n".join(line["text"] for line in recognized.lines)
-                    low = sum(word["ocr_confidence"] < 60 for word in recognized.words)
-                    if low:
-                        issue(
-                            rows,
-                            {"page": page},
-                            "ocr_confidence",
-                            f"{low} words scored below 60. Compare with the scan.",
-                        )
-                    if recognized.grids:
-                        issue(
-                            rows,
-                            {"page": page},
-                            "ocr_grid",
-                            "Check OCR grid boundaries and amounts against the image.",
-                            "medium",
-                        )
-                text_size += len(text)
-                if text_size > MAX_TEXT:
-                    raise ValueError("PDF exceeds the extracted text limit")
-                rows["pages"].append(
+    with _open(data) as pdf:
+        if only_page is not None and not 1 <= only_page <= len(pdf.pages):
+            raise ValueError("Page outside the attached document")
+        pages = pdf.pages if only_page is None else [pdf.pages[only_page - 1]]
+        text_size = 0
+        for key, value in sorted(pdf.metadata.items()):
+            text_size += len(str(value))
+            rows["metadata"].append({"property": key, "value": str(value)})
+        bookmarks = outlines(pdf)
+        for sheet in pages:
+            page = sheet.page_number
+            start_line = len(rows["lines"])
+            start_grid = len(rows["tables"])
+            if len(sheet.chars) > MAX_PAGE_CHARS or len(sheet.edges) > MAX_PAGE_EDGES:
+                raise ValueError("PDF page exceeds the character or line complexity limit")
+            text = sheet.extract_text()
+            embedded = bool(text.strip())
+            use_ocr = options.ocr == "force" or (options.ocr == "auto" and not embedded)
+            recognized = scan(sheet, options.ocr_language) if use_ocr else None
+            if recognized:
+                rows["lines"].extend(recognized.lines)
+                text = "\n".join(line["text"] for line in recognized.lines)
+                low = sum(word["ocr_confidence"] < 60 for word in recognized.words)
+                if low:
+                    issue(
+                        rows,
+                        {"page": page},
+                        "ocr_confidence",
+                        f"{low} words scored below 60. Compare with the scan.",
+                    )
+                if recognized.grids:
+                    issue(
+                        rows,
+                        {"page": page},
+                        "ocr_grid",
+                        "Check OCR grid boundaries and amounts against the image.",
+                        "medium",
+                    )
+            text_size += len(text)
+            if text_size > MAX_TEXT:
+                raise ValueError("PDF exceeds the extracted text limit")
+            rows["pages"].append(
+                {
+                    "page": page,
+                    "text": text,
+                    "_cropbox": sheet.cropbox,
+                    "width": float(sheet.width),
+                    "height": float(sheet.height),
+                    "rotation": sheet.rotation or 0,
+                    "has_text": bool(text.strip()),
+                    "has_embedded_text": embedded,
+                    "text_source": "ocr" if recognized else ("embedded" if embedded else "none"),
+                    "ocr_confidence": mean(w["ocr_confidence"] for w in recognized.words)
+                    if recognized and recognized.words
+                    else None,
+                }
+            )
+            tree = page_tree(sheet)
+            tags = {} if recognized else heading_tags(tree)
+            for n, line in enumerate([] if recognized else sheet.extract_text_lines(return_chars=True), 1):
+                chars = line["chars"]
+                first = chars[0] if chars else {}
+                rows["lines"].append(
                     {
                         "page": page,
-                        "text": text,
-                        "_cropbox": sheet.cropbox,
-                        "width": float(sheet.width),
-                        "height": float(sheet.height),
-                        "rotation": sheet.rotation or 0,
-                        "has_text": bool(text.strip()),
-                        "has_embedded_text": embedded,
-                        "text_source": "ocr" if recognized else ("embedded" if embedded else "none"),
-                        "ocr_confidence": mean(w["ocr_confidence"] for w in recognized.words)
-                        if recognized and recognized.words
-                        else None,
+                        "line_no": n,
+                        "spaced_pair": spaced_pair(chars),
+                        "tag_level": next((tags[c["mcid"]] for c in chars if c.get("mcid") in tags), None),
+                        "size": round(first.get("size", 12), 1),
+                        "bold": "bold" in first.get("fontname", "").lower(),
+                        **{k: line[k] for k in ("text", "x0", "top", "x1", "bottom")},
                     }
                 )
-                tags = {} if recognized else heading_tags(sheet)
-                for n, line in enumerate([] if recognized else sheet.extract_text_lines(return_chars=True), 1):
-                    chars = line["chars"]
-                    first = chars[0] if chars else {}
-                    rows["lines"].append(
-                        {
-                            "page": page,
-                            "line_no": n,
-                            "spaced_pair": spaced_pair(chars),
-                            "tag_level": next((tags[c["mcid"]] for c in chars if c.get("mcid") in tags), None),
-                            "size": round(first.get("size", 12), 1),
-                            "bold": "bold" in first.get("fontname", "").lower(),
-                            **{k: line[k] for k in ("text", "x0", "top", "x1", "bottom")},
-                        }
-                    )
-                for n, link in enumerate(uri_annotations(sheet), 1):
-                    rows["links"].append(
-                        {
-                            "page": page,
-                            "link_no": n,
-                            "uri": link["uri"],
-                            **{k: link.get(k) for k in ("x0", "top", "x1", "bottom")},
-                        }
-                    )
-                for n, word in enumerate(recognized.words if recognized else sheet.extract_words(), 1):
-                    if len(rows["words"]) + len(rows["cells"]) >= MAX_ITEMS:
-                        raise ValueError("Too many extracted words and cells")
-                    rows["words"].append(
-                        {
-                            "page": page,
-                            "word_no": n,
-                            "ocr_confidence": word.get("ocr_confidence"),
-                            "text": word["text"],
-                            "x0": word["x0"],
-                            "top": word["top"],
-                            "x1": word["x1"],
-                            "bottom": word["bottom"],
-                        }
-                    )
-                num = 0
-                detected = ((b, g, None) for b, g in recognized.grids) if recognized else ruled_grids(sheet)
-                for bounds, grid, boxes in detected:
-                    # Borders around callouts and empty form boxes can look like ruled tables.
-                    if not any((value or "").strip() for line in grid for value in line):
-                        continue
-                    num += 1
-                    if len(grid[0]) > 256:
-                        raise ValueError("Extracted table exceeds 256 columns")
-                    if len(grids) >= MAX_GRIDS:
-                        raise ValueError("Too many detected tables")
-                    if len(rows["words"]) + len(rows["cells"]) + len(grid) * len(grid[0]) > MAX_ITEMS:
-                        raise ValueError("Too many extracted words and cells")
-                    if any(len(row) != len(grid[0]) for row in grid):
-                        raise ValueError("Detected a nonrectangular grid")
-                    names = headers(grid[0])
-                    grids[page, num] = names
-                    matrices[page, num] = grid
-                    rows["tables"].append(
-                        {
-                            "page": page,
-                            "table_no": num,
-                            "table_name": f"page_{page}_table_{num}",
-                            "_boxes": boxes,
-                            "viewer_url": f"{source_url}#page={page}{region(bounds, sheet.cropbox)}"
-                            if source_url
-                            else None,
-                            "grid_source": "ocr" if recognized else "pdf",
-                            "extracted_name": extracted_name(page, num),
-                            "locator": f"/document/page[{page}]/table[{num}]",
-                            **dict(zip(("x0", "top", "x1", "bottom"), bounds, strict=True)),
-                            "row_count": len(grid),
-                            "column_count": len(names),
-                        }
-                    )
-                    # Retain both the original cells and the convenient first-row-as-headers projection.
-                    rows[f"page_{page}_table_{num}"] = [
-                        {"_page": page, "_row": index, **dict(zip(names, values, strict=True))}
-                        for index, values in enumerate(grid[1:], 2)
-                    ]
-                    for r, row in enumerate(grid, 1):
-                        for c, cell in enumerate(row, 1):
-                            rows["cells"].append(
-                                {
-                                    "page": page,
-                                    "table_no": num,
-                                    "row_no": r,
-                                    "col_no": c,
-                                    "column_name": names[c - 1],
-                                    "value": cell,
-                                }
-                            )
-                label_grids(sheet, rows["tables"][start_grid:], rows["lines"][start_line:])
-                decorate(sheet, rows, rows["lines"][start_line:], rows["tables"][start_grid:], bookmarks.get(page, []))
-                sheet.close()
+            for n, link in enumerate(uri_annotations(sheet), 1):
+                rows["links"].append(
+                    {
+                        "page": page,
+                        "link_no": n,
+                        "uri": link["uri"],
+                        **{k: link.get(k) for k in ("x0", "top", "x1", "bottom")},
+                    }
+                )
+            for n, word in enumerate(recognized.words if recognized else sheet.extract_words(), 1):
+                if len(rows["words"]) + len(rows["cells"]) >= MAX_ITEMS:
+                    raise ValueError("Too many extracted words and cells")
+                rows["words"].append(
+                    {
+                        "page": page,
+                        "word_no": n,
+                        "ocr_confidence": word.get("ocr_confidence"),
+                        "text": word["text"],
+                        "x0": word["x0"],
+                        "top": word["top"],
+                        "x1": word["x1"],
+                        "bottom": word["bottom"],
+                    }
+                )
+            num = 0
+            detected = ((b, g, None) for b, g in recognized.grids) if recognized else ruled_grids(sheet)
+            for bounds, grid, boxes in detected:
+                # Borders around callouts and empty form boxes can look like ruled tables.
+                if not any((value or "").strip() for line in grid for value in line):
+                    continue
+                num += 1
+                if len(grid[0]) > 256:
+                    raise ValueError("Extracted table exceeds 256 columns")
+                if len(matrices) >= MAX_GRIDS:
+                    raise ValueError("Too many detected tables")
+                if len(rows["words"]) + len(rows["cells"]) + len(grid) * len(grid[0]) > MAX_ITEMS:
+                    raise ValueError("Too many extracted words and cells")
+                if any(len(row) != len(grid[0]) for row in grid):
+                    raise ValueError("Detected a nonrectangular grid")
+                names = headers(grid[0])
+                matrices[page, num] = grid
+                rows["tables"].append(
+                    {
+                        "page": page,
+                        "table_no": num,
+                        "table_name": f"page_{page}_table_{num}",
+                        "_boxes": boxes,
+                        "viewer_url": f"{source_url}#page={page}{region(bounds, sheet.cropbox)}"
+                        if source_url
+                        else None,
+                        "grid_source": "ocr" if recognized else "pdf",
+                        "extracted_name": extracted_name(page, num),
+                        "locator": f"/document/page[{page}]/table[{num}]",
+                        **dict(zip(("x0", "top", "x1", "bottom"), bounds, strict=True)),
+                        "row_count": len(grid),
+                        "column_count": len(names),
+                    }
+                )
+                # Retain both the original cells and the convenient first-row-as-headers projection.
+                rows[f"page_{page}_table_{num}"] = [
+                    {"_page": page, "_row": index, **dict(zip(names, values, strict=True))}
+                    for index, values in enumerate(grid[1:], 2)
+                ]
+                for r, row in enumerate(grid, 1):
+                    for c, cell in enumerate(row, 1):
+                        rows["cells"].append(
+                            {
+                                "page": page,
+                                "table_no": num,
+                                "row_no": r,
+                                "col_no": c,
+                                "column_name": names[c - 1],
+                                "value": cell,
+                            }
+                        )
+            label_grids(sheet, rows["tables"][start_grid:], rows["lines"][start_line:], tree)
+            decorate(sheet, rows, rows["lines"][start_line:], rows["tables"][start_grid:], bookmarks.get(page, []))
+            sheet.close()
+    return rows, matrices
 
-    except ValueError:
-        raise
-    except Exception as exc:
-        # pdfplumber wraps pdfminer errors on newer releases.
-        if isinstance(exc, PDFPasswordIncorrect) or isinstance(exc.__context__, PDFPasswordIncorrect):
-            raise ValueError("Password-protected PDF. Supply a decrypted copy.") from exc
-        raise ValueError("Could not parse PDF structure") from exc
+
+def _physical(
+    data: bytes, options: Options, source_url: str | None, key: bytes | None, only_page: int | None
+) -> tuple[dict[str, Rows], dict[GridKey, Grid]]:
+    """Persist only native whole-document rows, never OCR, model output or Python objects."""
+    root = os.getenv("PDF_EXTRACTOR_CACHE_DIR")
+    if not root or not key or only_page is not None or options.ocr != "off":
+        return _extract(data, options, source_url, only_page)
+    from .cache import ResultCache, private_folder
+
+    # Bump this namespace when changing raw row semantics or parser dependencies.
+    digest = hashlib.sha256(b"pdf-rows-v1:" + pdfplumber.__version__.encode() + b":" + key).hexdigest()
+    try:
+        cache = ResultCache(private_folder(Path(root).expanduser() / "native-v1"), documents=True)
+        hit = cache.lookup(digest)
+    except OSError, ValueError, sqlite3.Error:
+        return _extract(data, options, source_url, None)
+    if hit is not None:
+        # JSON arrays representing these three parser tuples need their original shape.
+        rows: dict[str, Rows] = hit["rows"]
+        for page in rows["pages"]:
+            page["_cropbox"] = tuple(page["_cropbox"])
+        for line in rows["lines"]:
+            if line.get("spaced_pair"):
+                line["spaced_pair"] = tuple(line["spaced_pair"])
+        for table in rows["tables"]:
+            table["_boxes"] = [[tuple(box) if box else None for box in row] for row in table["_boxes"]]
+        return rows, {(p, n): grid for p, n, grid in hit["grids"]}
+    rows, matrices = _extract(data, options, source_url, None)
+    # Avoid allocating large temporary strings for documents unlikely to fit.
+    if len(rows["words"]) + len(rows["cells"]) < 100_000:
+        with contextlib.suppress(OSError, ValueError, TypeError, sqlite3.Error):
+            cache.save(digest, {"rows": rows, "grids": [(p, n, g) for (p, n), g in matrices.items()]})
+    return rows, matrices
+
+
+def parse(
+    data: bytes,
+    options: Options = DEFAULT_OPTIONS,
+    *,
+    file_url: str | None = None,
+    only_page: int | None = None,
+    cache_key: bytes | None = None,
+) -> Document:
+    """Extract text, word boxes and ruled tables using one-based coordinates."""
+    source_url = options.source_url or file_url
+    rows, matrices = _physical(data, options, source_url, cache_key, only_page)
+    grids = {key: headers(grid[0]) for key, grid in matrices.items()}
+    if only_page is not None:
+        # Only physical grids, labels and word boxes are valid in a page-local read.
+        # Never publish a partial inventory or infer cross-page relationships from it.
+        return Document(rows, grids, {}, matrices, options.agent, options.vision, source_url)
     datasets = combine(rows, grids, {key: grid[0] for key, grid in matrices.items()})
     organize(rows)
     analyze(rows, matrices)
@@ -437,6 +537,38 @@ def original(key: bytes) -> bytes:
     return data
 
 
+@lru_cache(maxsize=32)
+def deferred_pages(key: bytes) -> int:
+    """Return the validated page count, or zero for eager OCR and tiny reports."""
+    _, _, ocr, *_ = json.loads(key)
+    if ocr != "off":
+        return 0
+    data = original(key)
+    with _open(data) as pdf:
+        count = len(pdf.pages)
+        # Tiny reports can publish an exact catalog in a single round trip.
+        return count if count > 2 or len(data) > 64 * 1024 else 0
+
+
+# Avoid a second page decode when a full scan has already populated the bounded LRU.
+_resident: WeakValueDictionary[bytes, Document] = WeakValueDictionary()
+
+
+@lru_cache(maxsize=3)
+def _page(key: bytes, page: int) -> Document:
+    filename, _, *args = json.loads(key)
+    return parse(original(key), Options(*args), only_page=page, file_url=Path(filename).as_uri())
+
+
+def table_document(key: bytes, page: int) -> Document:
+    """Resolve only physical data on one page unless we already have all pages."""
+    if doc := _resident.get(key):
+        return doc
+    if not page or not deferred_pages(key):
+        return document(key)
+    return _page(key, page)
+
+
 @lru_cache(maxsize=3)
 def document(key: bytes) -> Document:
     """Reuse extraction across joins and queries. Never mix versions after cache eviction."""
@@ -444,4 +576,6 @@ def document(key: bytes) -> Document:
     path = Path(filename)
     # Never disclose the server's package directory through the built-in example.
     file_url = None if path == SAMPLE.resolve() else path.as_uri()
-    return parse(original(key), Options(*args), file_url=file_url)
+    doc = parse(original(key), Options(*args), file_url=file_url, cache_key=None if file_url is None else key)
+    _resident[key] = doc
+    return doc

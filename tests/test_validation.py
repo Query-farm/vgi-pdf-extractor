@@ -145,7 +145,7 @@ def test_long_typed_scan_and_late_failure(monkeypatch: pytest.MonkeyPatch) -> No
     original = document(key)
     grid: Grid = [[str(i), "1", "3.50"] for i in range(2050)]
     updated = replace(original, matrices={**original.matrices, (1, 1): [original.matrices[1, 1][0], *grid]})
-    monkeypatch.setattr(structured, "document", lambda _: updated)
+    monkeypatch.setattr(structured, "selector_document", lambda *args, **kwargs: updated)
     req = DataArgs(
         request="Q1",
         page=1,

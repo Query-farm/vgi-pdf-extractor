@@ -82,6 +82,12 @@ def check_pdf(db: duckdb.DuckDBPyConnection, path: Path, archive: ZipFile) -> di
             "SELECT page,table_no,extracted_name,row_count,column_count FROM pdf.tables ORDER BY 1,2"
         ).fetchall()
         assert grids == len(info) == len(listing)
+        named = db.execute("SHOW TABLES FROM pdf.tables").fetchall()
+        checked = db.execute("SELECT table_name, detail_rows FROM pdf.table_index WHERE status='ready'").fetchall()
+        assert db.execute("SELECT count(*) FROM pdf.table_index").fetchone() == (grids,)
+        assert sorted(named) == sorted((name,) for name, _ in checked)
+        for alias, expected_rows in checked:
+            assert db.execute(f'SELECT count(*) FROM pdf.tables."{alias}"').fetchone() == (expected_rows,)
         assert sorted(listing) == sorted((row[2],) for row in info)
         paths = {
             (p, t): loc
