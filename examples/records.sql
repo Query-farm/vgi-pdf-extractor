@@ -1,8 +1,10 @@
 -- Run from the worker project root after make build.
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
-ATTACH 'examples/directory.pdf' AS directory (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS directory (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/directory.pdf'
 );
 
 -- Start here for any PDF. An empty result means no automatic matches.
@@ -22,8 +24,10 @@ FROM directory.read_records(
 )
 ORDER BY employee_id;
 
-ATTACH 'examples/invoices.pdf' AS bills (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS bills (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/invoices.pdf'
 );
 SELECT * FROM bills.record_types ORDER BY kind;
 SHOW TABLES FROM bills.records;
@@ -53,8 +57,10 @@ WHERE f.field_name = 'invoice_total' ORDER BY i.invoice_number;
 SELECT page, field_name, issue FROM bills.record_issues ORDER BY page, field_name;
 
 -- Each shipment numbers its own packages starting at P1.
-ATTACH 'examples/shipments.pdf' AS manifest (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS manifest (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/shipments.pdf'
 );
 
 WITH shipments AS (

@@ -10,7 +10,7 @@ DESCRIPTION = (
     "Extract tables and repeated records from local PDFs and trace results to the original pages, words and cells."
 )
 DOC = (
-    "Attach a PDF or a local folder of related reports with the stdio worker. "
+    "Set PDF_PATH to a local PDF or folder of related reports when attaching pdf_extractor with the stdio worker. "
     "The built-in sales example works on every transport. "
     "Use SHOW TABLES FROM pdf_extractor.tables for validated captions. Check main.table_index for withheld "
     "grids and printed totals. A folder combines only compatible results present in every file. "

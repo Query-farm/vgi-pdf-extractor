@@ -3,9 +3,10 @@
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH 'january.pdf' AS flight_report (
+ATTACH 'pdf_extractor' AS flight_report (
   TYPE vgi,
-  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0'
+  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0',
+  PDF_PATH 'january.pdf'
 );
 
 -- To browse every grid interactively, run SHOW TABLES FROM flight_report.extracted;
@@ -49,9 +50,10 @@ WHERE page = 27 AND table_no = 1 AND row_no = 26
 ORDER BY col_no;
 
 -- The same table was on a different page the previous month.
-ATTACH 'december.pdf' AS prior_report (
+ATTACH 'pdf_extractor' AS prior_report (
   TYPE vgi,
-  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0'
+  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0',
+  PDF_PATH 'december.pdf'
 );
 
 CREATE TEMP TABLE dec_flights AS

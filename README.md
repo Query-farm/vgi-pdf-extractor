@@ -14,9 +14,10 @@ Extract tables and repeated records with SQL, then check the results against the
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH 'january.pdf' AS flight_report (
+ATTACH 'pdf_extractor' AS flight_report (
   TYPE vgi,
-  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor'
+  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor',
+  PDF_PATH 'january.pdf'
 );
 
 SELECT page, label FROM flight_report.find_tables('flight cancellations');
@@ -31,7 +32,7 @@ LIMIT 3;
 
 PSA cancelled 9.00% of its flights, compared with Southwest’s 2.86%. Open page 27 to check the printed counts. Now try `SHOW TABLES FROM flight_report.extracted;` or [join December and January](examples/flights/flights.sql) to see whose rate rose most. The table moves between reports, so we select it by caption.
 
-VGI downloads and caches a self-contained worker for Apple Silicon Macs, Linux (x64 or ARM64) and Windows x64. The PDFs stay on your machine. To reproduce this release exactly, use `github-auto://Query-farm/vgi-pdf-extractor@v0.3.0` as the location. This example requires no account, OCR engine or AI model. Substitute a local filename for `january.pdf` to explore your own document. Start with `SELECT * FROM flight_report.tables;` to inspect its layout.
+VGI downloads and caches a self-contained worker for Apple Silicon Macs, Linux (x64 or ARM64) and Windows x64. The PDFs stay on your machine. To reproduce this release exactly, use `github-auto://Query-farm/vgi-pdf-extractor@v0.3.0` as the location. This example requires no account, OCR engine or AI model. To read your own document, change `PDF_PATH` to its path. Keep `LOCATION` pointed at the worker. Start with `SELECT * FROM flight_report.tables;` to inspect its layout.
 
 The worker uses [pdfplumber](https://github.com/jsvine/pdfplumber) to extract text and ruled tables locally. OCR and local vision are optional. External vision requires explicit configuration. For unattended imports, start with the [production checklist](OPERATIONS.md) and [validated invoice](examples/validated-invoice.sql).
 
@@ -39,14 +40,16 @@ The worker uses [pdfplumber](https://github.com/jsvine/pdfplumber) to extract te
 
 The operating carrier table moves from page 29 in December 2024 to page 27 in January 2025. The printed caption stays the same. If an editor asks whether cancellations increased, you can attach the folder once and calculate the rate for each month without finding either page.
 
-Unzip the [flight cancellations demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.3.0/flight-cancellations.zip) into a folder called `reports`. Start DuckDB in its parent directory. Keep only the two DOT PDFs in that folder. The [complete example](examples/monthly.sql) also shows how to investigate a withheld table.
+Unzip the [flight cancellations demo](https://github.com/Query-farm/vgi-pdf-extractor/releases/download/v0.3.0/flight-cancellations.zip) into a folder called `reports`. Start DuckDB in its parent directory. Keep only the two DOT PDFs in that folder. Set `PDF_PATH` to `'./reports'` or an absolute path such as `'/Users/alex/Downloads/reports'`. The worker reads the PDFs directly inside that folder and skips subfolders. `AS monthly` names the catalog in DuckDB. Check `monthly.documents` to see which PDFs were attached. The [complete example](examples/monthly.sql) also shows how to investigate a withheld table.
 
 ```sql
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH 'reports' AS monthly (
-    TYPE vgi, LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0'
+ATTACH 'pdf_extractor' AS monthly (
+  TYPE vgi,
+  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0',
+  PDF_PATH './reports'
 );
 
 SELECT filename, page_count FROM monthly.documents ORDER BY filename;
@@ -67,6 +70,8 @@ ORDER BY filename;
 | january.pdf | 27 | 14 | 539,747 | 16,312 | 3.02% |
 
 The percentage more than quadrupled. The carrier list changed, so the aggregate alone cannot tell you how an individual airline performed. The query sums the underlying counts before calculating the rate. Averaging airline percentages would give a small carrier as much weight as a large one.
+
+The shorthand `ATTACH './reports' AS monthly (TYPE vgi, LOCATION 'github-auto://Query-farm/vgi-pdf-extractor');` also works. With the explicit form above, the same `PDF_PATH` option accepts a single file or a directory.
 
 ### Check the evidence
 
@@ -135,9 +140,10 @@ The first run downloads dependencies and installs VGI. To explore interactively,
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH 'src/pdf_catalog_worker/sales.pdf' AS report (
+ATTACH 'pdf_extractor' AS report (
   TYPE vgi,
-  LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'src/pdf_catalog_worker/sales.pdf'
 );
 ```
 
@@ -152,8 +158,10 @@ A personnel directory can print one employee after another, each with four label
 After loading VGI as above, try the following in DuckDB. The [complete walkthrough](examples/records.sql) also includes invoices and nested shipping labels.
 
 ```sql
-ATTACH 'examples/directory.pdf' AS directory (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS directory (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/directory.pdf'
 );
 SELECT * FROM directory.record_types ORDER BY kind;
 ```
@@ -218,8 +226,10 @@ Discovery uses common identifiers such as invoice numbers, employee IDs, SKUs, c
 The [three invoices](examples/invoices.pdf) contain five purchases. Two invoices share page one. The third spans two pages. Joining by page would assign some purchases to the wrong invoice.
 
 ```sql
-ATTACH 'examples/invoices.pdf' AS bills (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS bills (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/invoices.pdf'
 );
 SELECT * FROM bills.record_types ORDER BY kind;
 ```
@@ -276,8 +286,10 @@ Open the [sample shipping report](examples/pivot.pdf). North shipped 78 cases. H
 After `make build`, run the [complete example](examples/pivot.sql) from the project directory, or use the following SQL in the DuckDB session above. These options require version 0.2.2 or later.
 
 ```sql
-ATTACH 'examples/pivot.pdf' AS shipments (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS shipments (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/pivot.pdf'
 );
 
 SELECT region, product, column_group AS sales_year, column_label AS quarter,
@@ -315,8 +327,10 @@ North and South reconcile to 78 and 130 from eight detail cells each. The bottom
 In the January flight report, an airport can serve many airlines, and cancellation rates have different denominators. Only scheduled and cancelled counts belong in this check. Run `make test-flights` to get the verified PDFs, then use the local worker.
 
 ```sql
-ATTACH '.tools/flights/january.pdf' AS dot (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS dot (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH '.tools/flights/january.pdf'
 );
 
 SELECT _row, _row_type, _detail_count, _total_status,
@@ -353,8 +367,10 @@ Start DuckDB in the project root after running `make test-layouts`. Ask the work
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH '.tools/table-examples/us-004.pdf' AS loans (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS loans (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH '.tools/table-examples/us-004.pdf'
 );
 
 SELECT page, table_no, suggested_layout, suggested_header_row,
@@ -382,8 +398,10 @@ With one row label, a caption above visibly indented records can supply `_row_gr
 On page 1 of `spanning_cells.pdf`, each scenario has its own caption followed by the same headings for 2007 through 2011. The first grid contains three such blocks. A single choice of `header_row` would leave two extra headings in the data.
 
 ```sql
-ATTACH '.tools/table-examples/spanning_cells.pdf' AS servers (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS servers (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH '.tools/table-examples/spanning_cells.pdf'
 );
 
 SELECT _section_no, _section, count(*) AS records, sum(c_2011) AS total_2011
@@ -866,8 +884,10 @@ duckdb -bail :memory: < examples/vision-external.sql
 The [annual report](examples/annual.pdf) is a second, fictional example. Its payroll table repeats the headings on page 2 and starts page 3 with a department. Two subtotals and a grand total also appear. Adding every number in the wages column would overstate payroll. Run [annual.sql](examples/annual.sql) for the whole example or continue in the same session.
 
 ```sql
-ATTACH 'examples/annual.pdf' AS annual (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS annual (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/annual.pdf'
 );
 SELECT title, start_page, end_page, source FROM annual.sections ORDER BY section_id;
 SELECT page, text FROM annual.read_section('Employment') WHERE element_type = 'paragraph';

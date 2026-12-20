@@ -738,7 +738,10 @@ class LocalOptions:
     source_url: Annotated[
         str, AttachOption(desc="Public HTTPS location of this PDF for viewer links only. Never fetched.")
     ] = ""
-    pdf_path: Annotated[str, AttachOption(desc="Local PDF filename. Empty selects the built-in sales report.")] = ""
+    pdf_path: Annotated[
+        str,
+        AttachOption(desc="Path to a local PDF or folder of PDFs. Omit to use the built-in sales report."),
+    ] = ""
     ocr: Annotated[
         str, AttachOption(desc="Use Tesseract on pages without text (auto), all pages (force) or none (off).")
     ] = "off"

@@ -105,7 +105,7 @@ def main() -> None:
         assert cell == ("1899", url + "#page=27&search=1899&phrase=true&viewrect=428,330,95,13:~:text=21094-,1899,-9.0")
         assert db.execute("""SELECT sum(flight_operations_cancelled)
             FROM published.read_table('Table 6A',page:=27,layout:='auto')""").fetchone() == (16312,)
-        db.execute(f"ATTACH '{ROOT}' AS monthly (TYPE vgi, LOCATION '{location}')")
+        db.execute(f"ATTACH 'pdf_extractor' AS monthly (TYPE vgi, LOCATION '{location}', PDF_PATH '{ROOT}')")
         assert db.execute("""SELECT filename, _page, count(*), sum(flight_operations_scheduled),
                                      sum(flight_operations_cancelled), count(DISTINCT _table_url)
                               FROM monthly.tables.flight_cancellations_by_reporting_operating_carrier

@@ -2,8 +2,10 @@
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH 'reports' AS monthly (
-    TYPE vgi, LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0'
+ATTACH 'pdf_extractor' AS monthly (
+  TYPE vgi,
+  LOCATION 'github-auto://Query-farm/vgi-pdf-extractor@v0.3.0',
+  PDF_PATH './reports'
 );
 
 -- Check the file list before comparing periods.

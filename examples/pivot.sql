@@ -1,8 +1,10 @@
 -- Run from the repository root after make build.
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
-ATTACH 'examples/pivot.pdf' AS shipments (
-  TYPE vgi, LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+ATTACH 'pdf_extractor' AS shipments (
+  TYPE vgi,
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'examples/pivot.pdf'
 );
 
 -- How many cases did each region ship in the first half of each year?

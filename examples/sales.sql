@@ -2,9 +2,10 @@
 CREATE EXTENSION REPOSITORY IF NOT EXISTS query.farm;
 INSTALL AND LOAD vgi FROM query.farm;
 
-ATTACH 'src/pdf_catalog_worker/sales.pdf' AS report (
+ATTACH 'pdf_extractor' AS report (
   TYPE vgi,
-  LOCATION '.venv/bin/vgi-pdf-extractor-worker'
+  LOCATION '.venv/bin/vgi-pdf-extractor-worker',
+  PDF_PATH 'src/pdf_catalog_worker/sales.pdf'
 );
 
 -- Discover the typed tables in this PDF. Pick the first name from the list.
